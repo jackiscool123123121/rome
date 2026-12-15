@@ -1,438 +1,701 @@
 use std::path::PathBuf;
 
-use eframe::egui;
+use eframe::egui::{self, Align, Button, Label, Layout, RichText, Ui};
 use rome_core::disk::SongEntry;
 
 use crate::app::{RomeApp, Tab};
 use crate::bundle::{self, BundleSource};
 use crate::jobs::{AddMode, Job, SongInput};
+use crate::theme;
 
-/// Draws the shared "pick 4 stems, or 1 combined WAV" input form used by both
-/// the Songs-tab add form and the Bundle-tab add form. Returns true if the
-/// form currently has everything needed to build a SongInput.
-fn input_mode_form(
-    ui: &mut egui::Ui,
-    id_salt: &str,
+fn file_picker(ui: &mut Ui, label: &str, file: &mut Option<PathBuf>, extensions: &[&str]) {
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(
+            egui::vec2(66.0, ui.spacing().interact_size.y),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                ui.label(label);
+            },
+        );
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui
+                .button(if file.is_some() {
+                    "Change…"
+                } else {
+                    "Choose…"
+                })
+                .on_hover_text(format!("Choose {label}"))
+                .clicked()
+            {
+                if let Some(path) = rfd::FileDialog::new()
+                    .add_filter(label, extensions)
+                    .pick_file()
+                {
+                    *file = Some(path);
+                }
+            }
+
+            let name = file
+                .as_deref()
+                .and_then(|path| path.file_name())
+                .map(|name| name.to_string_lossy());
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let text = match name.as_deref() {
+                    Some(name) => RichText::new(name),
+                    None => RichText::new("No file selected").color(theme::MUTED),
+                };
+                let response = ui.add(Label::new(text).truncate());
+                if let Some(path) = file.as_deref() {
+                    response.on_hover_text(path.display().to_string());
+                }
+            });
+        });
+    });
+}
+
+fn song_form(
+    ui: &mut Ui,
+    id: &str,
+    name: &mut String,
     mode: &mut AddMode,
     stems: &mut [Option<PathBuf>; 4],
     combined: &mut Option<PathBuf>,
-) -> bool {
-    ui.horizontal(|ui| {
-        ui.label("Input:");
-        egui::ComboBox::from_id_salt(id_salt)
-            .selected_text(match mode {
-                AddMode::FourStems => "4 separate stem files",
-                AddMode::CombinedWav => "1 combined multi-stem WAV",
-            })
-            .show_ui(ui, |ui| {
-                ui.selectable_value(mode, AddMode::FourStems, "4 separate stem files");
-                ui.selectable_value(mode, AddMode::CombinedWav, "1 combined multi-stem WAV");
-            });
+    action: &str,
+) -> Option<(String, SongInput)> {
+    ui.label("Song name");
+    ui.add(
+        egui::TextEdit::singleline(name)
+            .desired_width(f32::INFINITY)
+            .hint_text("Enter a song name"),
+    );
+    ui.horizontal_wrapped(|ui| {
+        ui.selectable_value(mode, AddMode::FourStems, "Four stem files");
+        ui.selectable_value(mode, AddMode::CombinedWav, "Combined WAV");
     });
 
-    match mode {
+    let files_ready = match mode {
         AddMode::FourStems => {
-            let labels = ["Stem 1", "Stem 2", "Stem 3", "Stem 4"];
-            for i in 0..4 {
-                ui.horizontal(|ui| {
-                    ui.label(labels[i]);
-                    let shown = stems[i]
-                        .as_ref()
-                        .map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string())
-                        .unwrap_or_else(|| "(none)".to_string());
-                    ui.label(shown);
-                    if ui.button("Browse...").clicked() {
-                        if let Some(path) = rfd::FileDialog::new()
-                            .add_filter("audio", &["wav", "flac", "mp3", "ogg"])
-                            .pick_file()
-                        {
-                            stems[i] = Some(path);
-                        }
-                    }
+            for (i, file) in stems.iter_mut().enumerate() {
+                ui.push_id((id, i), |ui| {
+                    file_picker(
+                        ui,
+                        &format!("Stem {}", i + 1),
+                        file,
+                        &["wav", "flac", "mp3", "ogg"],
+                    );
                 });
             }
-            stems.iter().all(|s| s.is_some())
+            stems.iter().all(Option::is_some)
         }
         AddMode::CombinedWav => {
-            ui.horizontal(|ui| {
-                ui.label("Combined WAV");
-                let shown = combined
-                    .as_ref()
-                    .map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string())
-                    .unwrap_or_else(|| "(none)".to_string());
-                ui.label(shown);
-                if ui.button("Browse...").clicked() {
-                    if let Some(path) = rfd::FileDialog::new().add_filter("audio", &["wav"]).pick_file() {
-                        *combined = Some(path);
-                    }
-                }
+            ui.push_id((id, "combined"), |ui| {
+                file_picker(ui, "WAV file", combined, &["wav"])
             });
-            ui.weak("8-channel WAV: ch1-2/3-4/5-6/7-8 = stems 1-4 (TE / solderless \
-                      stem-loader format). Missing channels are silent.");
+            ui.weak(
+                "Channels 1–2, 3–4, 5–6 and 7–8 become stems 1–4. Missing channels are silent.",
+            );
             combined.is_some()
         }
+    };
+
+    let ready = files_ready && !name.trim().is_empty();
+    if !ui
+        .add_enabled(ready, theme::primary(action))
+        .on_disabled_hover_text("Enter a song name and choose the audio files.")
+        .clicked()
+    {
+        return None;
     }
+
+    let input = match mode {
+        AddMode::FourStems => {
+            SongInput::FourStems(std::array::from_fn(|i| stems[i].take().unwrap()))
+        }
+        AddMode::CombinedWav => SongInput::CombinedWav(combined.take().unwrap()),
+    };
+    *stems = Default::default();
+    *combined = None;
+    Some((std::mem::take(name), input))
+}
+
+fn track_row(ui: &mut Ui, name: &str, detail: &str, actions: impl FnOnce(&mut Ui)) {
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            actions(ui);
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add(Label::new(RichText::new(name).strong()).truncate())
+                        .on_hover_text(name);
+                    if !detail.is_empty() {
+                        ui.label(RichText::new(detail).small().color(theme::MUTED));
+                    }
+                });
+            });
+        });
+    });
+}
+
+fn scroll_list(id: &str, height: f32) -> egui::ScrollArea {
+    egui::ScrollArea::vertical()
+        .id_salt(id)
+        .max_height(height)
+        .auto_shrink([false, true])
+}
+
+fn duration(blocks: u64) -> String {
+    let seconds = (blocks * 128 + 24000) / 48000;
+    format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
 impl RomeApp {
-    pub(crate) fn songs_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        match &self.header {
-            None => { ui.label("connecting..."); return; }
-            Some(h) if !h.is_valid() => {
-                ui.colored_label(egui::Color32::from_rgb(220, 120, 30), "Disk not formatted.");
-                ui.label("Use the Device tab to format before adding songs.");
+    pub(crate) fn songs_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        self.library_card(ui, ctx);
+        if ui.available_width() >= 670.0 {
+            ui.columns(2, |columns| {
+                self.add_song_card(&mut columns[0]);
+                self.queue_card(&mut columns[1], ctx);
+            });
+        } else {
+            self.add_song_card(ui);
+            self.queue_card(ui, ctx);
+        }
+    }
+
+    fn library_card(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        theme::card(ui, |ui| {
+            match &self.header {
+                None => {
+                    theme::section(ui, "On your SP-1");
+                    ui.weak(
+                        "Connect your SP-1 by USB, then select Refresh device to see its songs.",
+                    );
+                    return;
+                }
+                Some(header) if !header.is_valid() => {
+                    theme::section(ui, "On your SP-1");
+                    ui.colored_label(
+                        theme::WARNING,
+                        "Storage needs to be formatted before you can transfer songs.",
+                    );
+                    if ui.button("Open Maintenance").clicked() {
+                        self.tab = Tab::Device;
+                    }
+                    return;
+                }
+                Some(_) => {}
+            }
+
+            let live: Vec<(u16, &SongEntry)> = self
+                .songs
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| !entry.is_free())
+                .map(|(i, entry)| (i as u16, entry))
+                .collect();
+            theme::section(ui, &format!("On your SP-1 ({})", live.len()));
+            if live.is_empty() {
+                ui.weak("Your library is empty. Queue a song below to get started.");
                 return;
             }
-            Some(h) => {
-                ui.label(format!(
-                    "v{}  -  {} songs  -  next free block {}",
-                    h.version, h.song_count, h.next_free_block
-                ));
-            }
-        }
 
-        ui.separator();
-        let live: Vec<(u16, SongEntry)> = self.songs.iter().enumerate()
-            .filter(|(_, e)| !e.is_free())
-            .map(|(i, e)| (i as u16, e.clone()))
-            .collect();
-
-        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-            let mut swap_req: Option<(u16, u16)> = None;
-            let mut remove_req: Option<u16> = None;
-            for (row, (idx, entry)) in live.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(format!("[{idx:>3}]"));
-                    ui.label(entry.name_str());
-                    let secs = entry.block_count as f64 * 128.0 / 48000.0;
-                    ui.weak(format!("{:.0}m{:02.0}s", (secs / 60.0).floor(), secs % 60.0));
-                    ui.add_space(8.0);
-                    if row > 0 && ui.small_button("Up").clicked() {
-                        swap_req = Some((*idx, live[row - 1].0));
-                    }
-                    if row + 1 < live.len() && ui.small_button("Down").clicked() {
-                        swap_req = Some((*idx, live[row + 1].0));
-                    }
-                    if ui.small_button("Remove").clicked() {
-                        remove_req = Some(*idx);
-                    }
-                });
-            }
-            if let Some((a, b)) = swap_req {
-                if !self.busy { self.spawn(Job::SwapSongs { idx_a: a, idx_b: b }, ctx); }
-            }
-            if let Some(idx) = remove_req {
-                if !self.busy { self.spawn(Job::RemoveSong { idx }, ctx); }
-            }
-        });
-
-        ui.separator();
-        ui.heading("Add song");
-        ui.horizontal(|ui| {
-            ui.label("Name:");
-            ui.text_edit_singleline(&mut self.new_name);
-        });
-        let form_ready = input_mode_form(
-            ui, "add_mode", &mut self.add_mode, &mut self.new_stems, &mut self.new_combined,
-        ) && !self.new_name.trim().is_empty();
-
-        if ui.add_enabled(form_ready, egui::Button::new("Add to queue")).clicked() {
-            let input = match self.add_mode {
-                AddMode::FourStems => {
-                    let stems: [PathBuf; 4] =
-                        std::array::from_fn(|i| self.new_stems[i].clone().unwrap());
-                    SongInput::FourStems(stems)
-                }
-                AddMode::CombinedWav => SongInput::CombinedWav(self.new_combined.clone().unwrap()),
-            };
-            self.queue.push((self.new_name.clone(), input));
-            self.new_name.clear();
-            self.new_stems = Default::default();
-            self.new_combined = None;
-        }
-
-        ui.separator();
-        ui.heading(format!("Transfer queue ({})", self.queue.len()));
-        let mut remove_queue: Option<usize> = None;
-        egui::ScrollArea::vertical().max_height(140.0).id_salt("queue_scroll").show(ui, |ui| {
-            for (i, (name, input)) in self.queue.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(format!("{}.", i + 1));
-                    ui.label(name);
-                    ui.weak(format!("({})", input.mode_label()));
-                    if ui.add_enabled(!self.busy, egui::Button::new("Remove")).clicked() {
-                        remove_queue = Some(i);
-                    }
-                });
-            }
-            if self.queue.is_empty() {
-                ui.weak("(empty -- add songs above, then Transfer All)");
-            }
-        });
-        if let Some(i) = remove_queue {
-            self.queue.remove(i);
-        }
-        if ui.add_enabled(!self.queue.is_empty() && !self.busy,
-            egui::Button::new(format!("Transfer All ({})", self.queue.len()))).clicked()
-        {
-            let items = std::mem::take(&mut self.queue);
-            self.spawn(Job::TransferQueue { items }, ctx);
-        }
-    }
-
-    pub(crate) fn bundle_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("Add a local song");
-        ui.horizontal(|ui| {
-            ui.label("Name:");
-            ui.text_edit_singleline(&mut self.bundle_new_name);
-        });
-        let form_ready = input_mode_form(
-            ui, "bundle_add_mode", &mut self.bundle_add_mode,
-            &mut self.bundle_new_stems, &mut self.bundle_new_combined,
-        ) && !self.bundle_new_name.trim().is_empty();
-        if ui.add_enabled(form_ready, egui::Button::new("Add to bundle")).clicked() {
-            let input = match self.bundle_add_mode {
-                AddMode::FourStems => {
-                    let stems: [PathBuf; 4] =
-                        std::array::from_fn(|i| self.bundle_new_stems[i].clone().unwrap());
-                    SongInput::FourStems(stems)
-                }
-                AddMode::CombinedWav => SongInput::CombinedWav(self.bundle_new_combined.clone().unwrap()),
-            };
-            self.bundle_items.push((self.bundle_new_name.clone(), BundleSource::Local(input)));
-            self.bundle_new_name.clear();
-            self.bundle_new_stems = Default::default();
-            self.bundle_new_combined = None;
-        }
-
-        ui.separator();
-        ui.heading("Add an already-uploaded song");
-        ui.weak("Pulls the song's audio off the device (from its stems) when the bundle is built.");
-        let live: Vec<(u16, SongEntry)> = self.songs.iter().enumerate()
-            .filter(|(_, e)| !e.is_free())
-            .map(|(i, e)| (i as u16, e.clone()))
-            .collect();
-        egui::ScrollArea::vertical().max_height(140.0).id_salt("device_songs_scroll").show(ui, |ui| {
-            if live.is_empty() {
-                ui.weak("(no songs on device -- Refresh, or check the Songs tab)");
-            }
-            for (idx, entry) in &live {
-                ui.horizontal(|ui| {
-                    ui.label(format!("[{idx:>3}]"));
-                    ui.label(entry.name_str());
-                    if ui.small_button("Add to bundle").clicked() {
-                        self.bundle_items.push((
-                            entry.name_str().to_string(),
-                            BundleSource::Device {
-                                block_start: entry.block_start,
-                                block_count: entry.block_count,
+            let mut job = None;
+            scroll_list("library_rows", 210.0).show(ui, |ui| {
+                for (row, &(idx, entry)) in live.iter().enumerate() {
+                    ui.push_id(idx, |ui| {
+                        track_row(
+                            ui,
+                            entry.name_str(),
+                            &duration(u64::from(entry.block_count)),
+                            |ui| {
+                                if ui.add_enabled(!self.busy, Button::new("Remove…")).clicked() {
+                                    let result = rfd::MessageDialog::new()
+                                        .set_title("Remove song from SP-1?")
+                                        .set_description(format!(
+                                            "Remove “{}” from the device library?",
+                                            entry.name_str()
+                                        ))
+                                        .set_buttons(rfd::MessageButtons::YesNo)
+                                        .set_level(rfd::MessageLevel::Warning)
+                                        .show();
+                                    if result == rfd::MessageDialogResult::Yes {
+                                        job = Some(Job::RemoveSong { idx });
+                                    }
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !self.busy && row + 1 < live.len(),
+                                        Button::new("Down"),
+                                    )
+                                    .clicked()
+                                {
+                                    job = Some(Job::SwapSongs {
+                                        idx_a: idx,
+                                        idx_b: live[row + 1].0,
+                                    });
+                                }
+                                if ui
+                                    .add_enabled(!self.busy && row > 0, Button::new("Up"))
+                                    .clicked()
+                                {
+                                    job = Some(Job::SwapSongs {
+                                        idx_a: idx,
+                                        idx_b: live[row - 1].0,
+                                    });
+                                }
                             },
-                        ));
-                    }
-                });
-            }
-        });
-
-        ui.separator();
-        ui.heading(format!("Bundle contents ({})", self.bundle_items.len()));
-        let mut swap_req: Option<(usize, usize)> = None;
-        let mut remove_req: Option<usize> = None;
-        egui::ScrollArea::vertical().max_height(160.0).id_salt("bundle_items_scroll").show(ui, |ui| {
-            for (i, (name, source)) in self.bundle_items.iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.label(format!("{}.", i + 1));
-                    ui.label(name);
-                    ui.weak(format!("({})", source.label()));
-                    ui.add_space(8.0);
-                    if i > 0 && ui.small_button("Up").clicked() {
-                        swap_req = Some((i, i - 1));
-                    }
-                    if i + 1 < self.bundle_items.len() && ui.small_button("Down").clicked() {
-                        swap_req = Some((i, i + 1));
-                    }
-                    if ui.small_button("Remove").clicked() {
-                        remove_req = Some(i);
-                    }
-                });
-            }
-            if self.bundle_items.is_empty() {
-                ui.weak("(empty -- add songs above)");
-            }
-        });
-        if let Some((a, b)) = swap_req {
-            self.bundle_items.swap(a, b);
-        }
-        if let Some(i) = remove_req {
-            self.bundle_items.remove(i);
-        }
-
-        ui.horizontal(|ui| {
-            if ui.add_enabled(!self.bundle_items.is_empty() && !self.busy,
-                egui::Button::new("Save bundle as .zip...")).clicked()
-            {
-                if let Some(dest) = rfd::FileDialog::new()
-                    .set_file_name("bundle.rsp1")
-                    .add_filter("SP-1 song bundle", &["rsp1", "zip"])
-                    .save_file()
-                {
-                    let items = std::mem::take(&mut self.bundle_items);
-                    self.spawn(Job::SaveBundle { items, dest }, ctx);
+                        );
+                    });
                 }
+            });
+            if let Some(job) = job {
+                self.spawn(job, ctx);
             }
-            if ui.add_enabled(!self.busy, egui::Button::new("Import bundle...")).clicked() {
-                if let Some(src) = rfd::FileDialog::new()
-                    .add_filter("SP-1 song bundle", &["rsp1", "zip"])
-                    .pick_file()
-                {
-                    match bundle::load_bundle(&src) {
-                        Ok(songs) => {
-                            let n = songs.len();
-                            for (name, stems) in songs {
-                                self.queue.push((name, SongInput::FourStems(stems)));
+        });
+    }
+
+    fn add_song_card(&mut self, ui: &mut Ui) {
+        theme::card(ui, |ui| {
+            theme::section(ui, "Add a song");
+            if let Some(song) = song_form(
+                ui,
+                "song",
+                &mut self.new_name,
+                &mut self.add_mode,
+                &mut self.new_stems,
+                &mut self.new_combined,
+                "Add to queue",
+            ) {
+                self.queue.push(song);
+            }
+        });
+    }
+
+    fn queue_card(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        theme::card(ui, |ui| {
+            theme::section(ui, &format!("Transfer queue ({})", self.queue.len()));
+            if self.queue.is_empty() {
+                ui.weak("Add a song or import a bundle to fill the queue.");
+                if ui.button("Open Bundles").clicked() {
+                    self.tab = Tab::Bundle;
+                }
+                return;
+            }
+
+            let mut remove = None;
+            scroll_list("queue_rows", 175.0).show(ui, |ui| {
+                for (i, (name, input)) in self.queue.iter().enumerate() {
+                    ui.push_id(i, |ui| {
+                        track_row(ui, name, input.mode_label(), |ui| {
+                            if ui.add_enabled(!self.busy, Button::new("Remove")).clicked() {
+                                remove = Some(i);
                             }
-                            self.log = format!("imported {n} song(s) from bundle into the transfer queue");
-                            self.tab = Tab::Songs;
-                        }
-                        Err(e) => self.log = format!("bundle load failed: {e:#}"),
-                    }
+                        });
+                    });
+                }
+            });
+            if let Some(i) = remove {
+                self.queue.remove(i);
+                if self.queue.is_empty() {
+                    return;
                 }
             }
-        });
-        ui.weak("A bundle packs multiple songs, in order, with their stems, into one file \
-                  you can send to someone else -- import it on their machine to queue up \
-                  the same songs for transfer.");
-    }
 
-    pub(crate) fn device_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("Format");
-        ui.label("Erases the entire song catalog. This cannot be undone.");
-        ui.checkbox(&mut self.format_confirm, "I understand this erases all songs");
-        if ui.add_enabled(self.format_confirm && !self.busy, egui::Button::new("Format disk"))
-            .clicked()
-        {
-            self.format_confirm = false;
-            self.spawn(Job::Format, ctx);
-        }
-
-        ui.separator();
-        ui.heading("Bootloader");
-        ui.label("Powers the device off (SYSTEM_OFF). Press function afterward to \
-                   wake it into the bootloader for flashing.");
-        if ui.add_enabled(!self.busy, egui::Button::new("Enter bootloader")).clicked() {
-            self.spawn(Job::Bootloader, ctx);
-        }
-    }
-
-    pub(crate) fn flash_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.heading("Flash firmware");
-        ui.label("Device must already be in the bootloader (see the Device tab).");
-        ui.horizontal(|ui| {
-            ui.label("Port:");
-            egui::ComboBox::from_id_salt("flash_port")
-                .selected_text(if self.flash_port.is_empty() { "(select)" } else { &self.flash_port })
-                .show_ui(ui, |ui| {
-                    for p in &self.ports {
-                        ui.selectable_value(&mut self.flash_port, p.clone(), p);
-                    }
-                });
-            if ui.button("Reload").clicked() {
-                self.ports = rome_core::list_serial_ports().unwrap_or_default();
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Firmware:");
-            let shown = self.flash_path.as_ref()
-                .map(|p| p.file_name().unwrap_or_default().to_string_lossy().to_string())
-                .unwrap_or_else(|| "(none)".to_string());
-            ui.label(shown);
-            if ui.button("Browse...").clicked() {
-                if let Some(path) = rfd::FileDialog::new().add_filter("firmware", &["bin"]).pick_file() {
-                    self.flash_path = Some(path);
+            let ready = self.library_ready();
+            if !ready {
+                if self.header.is_some() {
+                    ui.weak("Format the device in Maintenance to transfer songs.");
+                } else {
+                    ui.weak("Connect your SP-1 and select Refresh device to transfer songs.");
                 }
             }
+            let label = if self.queue.len() == 1 {
+                "Transfer song".into()
+            } else {
+                format!("Transfer {} songs", self.queue.len())
+            };
+            if ui
+                .add_enabled(ready && !self.busy, theme::primary(label))
+                .clicked()
+            {
+                let items = std::mem::take(&mut self.queue);
+                self.spawn(Job::TransferQueue { items }, ctx);
+            }
         });
-        let ready = !self.flash_port.is_empty() && self.flash_path.is_some() && !self.busy;
-        if ui.add_enabled(ready, egui::Button::new("Flash")).clicked() {
-            self.spawn(
-                Job::Flash { port: self.flash_port.clone(), firmware: self.flash_path.clone().unwrap() },
-                ctx,
+    }
+
+    pub(crate) fn bundle_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        theme::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!self.busy, Button::new("Import bundle…"))
+                    .clicked()
+                {
+                    self.import_bundle();
+                }
+                if ui
+                    .add_enabled(
+                        !self.busy && !self.bundle_items.is_empty(),
+                        theme::primary("Save bundle…"),
+                    )
+                    .on_disabled_hover_text("Add songs to the bundle before saving.")
+                    .clicked()
+                {
+                    if let Some(dest) = rfd::FileDialog::new()
+                        .set_file_name("bundle.rsp1")
+                        .add_filter("SP-1 song bundle", &["rsp1", "zip"])
+                        .save_file()
+                    {
+                        let items = std::mem::take(&mut self.bundle_items);
+                        self.spawn(Job::SaveBundle { items, dest }, ctx);
+                    }
+                }
+            });
+            ui.weak("Import an .rsp1 or .zip bundle to add its songs to the transfer queue.");
+        });
+        if ui.available_width() >= 670.0 {
+            ui.columns(2, |columns| {
+                self.bundle_form_card(&mut columns[0]);
+                self.bundle_contents_card(&mut columns[1]);
+                self.bundle_device_card(&mut columns[1]);
+            });
+        } else {
+            self.bundle_form_card(ui);
+            self.bundle_contents_card(ui);
+            self.bundle_device_card(ui);
+        }
+    }
+
+    fn import_bundle(&mut self) {
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("SP-1 song bundle", &["rsp1", "zip"])
+            .pick_file()
+        else {
+            return;
+        };
+        match bundle::load_bundle(&path) {
+            Ok(songs) => {
+                let n = songs.len();
+                self.queue.extend(
+                    songs
+                        .into_iter()
+                        .map(|(name, stems)| (name, SongInput::FourStems(stems))),
+                );
+                self.report(
+                    format!("Added {n} songs from the bundle to the transfer queue"),
+                    false,
+                );
+                self.tab = Tab::Songs;
+            }
+            Err(e) => self.report(format!("Could not import bundle: {e:#}"), true),
+        }
+    }
+
+    fn bundle_form_card(&mut self, ui: &mut Ui) {
+        theme::card(ui, |ui| {
+            theme::section(ui, "Add from files");
+            if let Some((name, input)) = song_form(
+                ui,
+                "bundle_song",
+                &mut self.bundle_new_name,
+                &mut self.bundle_add_mode,
+                &mut self.bundle_new_stems,
+                &mut self.bundle_new_combined,
+                "Add to bundle",
+            ) {
+                self.bundle_items.push((name, BundleSource::Local(input)));
+            }
+        });
+    }
+
+    fn bundle_device_card(&mut self, ui: &mut Ui) {
+        theme::card(ui, |ui| {
+            theme::section(ui, "Add from your SP-1");
+            if !self.library_ready() {
+                ui.weak("Connect a formatted SP-1 and refresh to see its songs.");
+                return;
+            }
+            let mut live = self
+                .songs
+                .iter()
+                .enumerate()
+                .filter(|(_, entry)| !entry.is_free())
+                .peekable();
+            if live.peek().is_none() {
+                ui.weak("There are no songs on your SP-1 yet.");
+                return;
+            }
+            ui.weak("Keep your SP-1 connected while Rome saves songs from the device.");
+            scroll_list("bundle_device_rows", 160.0).show(ui, |ui| {
+                for (i, entry) in live {
+                    ui.push_id(i, |ui| {
+                        track_row(ui, entry.name_str(), "", |ui| {
+                            if ui.button("Add").clicked() {
+                                self.bundle_items.push((
+                                    entry.name_str().to_string(),
+                                    BundleSource::Device {
+                                        block_start: entry.block_start,
+                                        block_count: entry.block_count,
+                                    },
+                                ));
+                            }
+                        });
+                    });
+                }
+            });
+        });
+    }
+
+    fn bundle_contents_card(&mut self, ui: &mut Ui) {
+        theme::card(ui, |ui| {
+            theme::section(
+                ui,
+                &format!("Bundle contents ({})", self.bundle_items.len()),
             );
-        }
+            if self.bundle_items.is_empty() {
+                ui.weak("Add songs from files or from your SP-1 to build a bundle.");
+                return;
+            }
+
+            let mut swap = None;
+            let mut remove = None;
+            scroll_list("bundle_rows", 230.0).show(ui, |ui| {
+                for (i, (name, source)) in self.bundle_items.iter().enumerate() {
+                    ui.push_id(i, |ui| {
+                        track_row(ui, name, source.label(), |ui| {
+                            if ui.button("Remove").clicked() {
+                                remove = Some(i);
+                            }
+                            if ui
+                                .add_enabled(i + 1 < self.bundle_items.len(), Button::new("Down"))
+                                .clicked()
+                            {
+                                swap = Some((i, i + 1));
+                            }
+                            if ui.add_enabled(i > 0, Button::new("Up")).clicked() {
+                                swap = Some((i, i - 1));
+                            }
+                        });
+                    });
+                }
+            });
+            if let Some((a, b)) = swap {
+                self.bundle_items.swap(a, b);
+            }
+            if let Some(i) = remove {
+                self.bundle_items.remove(i);
+            }
+        });
     }
 
-    pub(crate) fn info_tab(&mut self, ui: &mut egui::Ui) {
-        let Some(h) = &self.header else {
-            ui.label("connecting...");
+    pub(crate) fn device_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        if self.header.is_none() {
+            ui.weak("Connect your SP-1 by USB, then select Refresh device.");
+        }
+        theme::card(ui, |ui| {
+            theme::section(ui, "Bootloader");
+            ui.weak("Power off the SP-1, then press its Function button to wake it into the bootloader.");
+            if ui
+                .add_enabled(!self.busy, Button::new("Enter bootloader"))
+                .clicked()
+            {
+                self.spawn(Job::Bootloader, ctx);
+            }
+            if ui.button("Open Firmware").clicked() {
+                self.tab = Tab::Flash;
+            }
+        });
+        theme::card(ui, |ui| {
+            theme::section(ui, "Format storage");
+            ui.colored_label(
+                theme::DANGER,
+                "Formatting permanently erases all songs on the device.",
+            );
+            ui.add_enabled(
+                !self.busy,
+                egui::Checkbox::new(
+                    &mut self.format_confirm,
+                    "I understand this erases all songs",
+                ),
+            );
+            let ready = self.format_confirm && !self.busy;
+            if ui
+                .add_enabled(ready, theme::danger("Format storage"))
+                .clicked()
+            {
+                self.format_confirm = false;
+                self.spawn(Job::Format, ctx);
+            }
+        });
+    }
+
+    pub(crate) fn flash_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        theme::card(ui, |ui| {
+            theme::section(ui, "Firmware setup");
+            ui.weak("Put your SP-1 in bootloader mode before selecting a serial port.");
+            if ui.button("Open Maintenance").clicked() {
+                self.tab = Tab::Device;
+            }
+            ui.separator();
+            ui.label("Serial port");
+            ui.horizontal_wrapped(|ui| {
+                let selected = if self.flash_port.is_empty() {
+                    "Select a port"
+                } else {
+                    &self.flash_port
+                };
+                egui::ComboBox::from_id_salt("flash_port")
+                    .selected_text(selected)
+                    .width(215.0)
+                    .truncate()
+                    .show_ui(ui, |ui| {
+                        if self.ports.is_empty() {
+                            ui.weak("No serial ports found");
+                        }
+                        for port in &self.ports {
+                            ui.selectable_value(&mut self.flash_port, port.clone(), port);
+                        }
+                    });
+                if ui
+                    .add_enabled(!self.busy, Button::new("Scan ports"))
+                    .clicked()
+                {
+                    match rome_core::list_serial_ports() {
+                        Ok(ports) => {
+                            if !ports.contains(&self.flash_port) {
+                                self.flash_port.clear();
+                            }
+                            self.ports = ports;
+                        }
+                        Err(e) => self.report(format!("Could not scan serial ports: {e:#}"), true),
+                    }
+                }
+            });
+            file_picker(ui, "Image", &mut self.flash_path, &["bin"]);
+            let ready = !self.flash_port.is_empty() && self.flash_path.is_some() && !self.busy;
+            if ui
+                .add_enabled(ready, theme::primary("Flash firmware"))
+                .on_disabled_hover_text("Select a serial port and a .bin firmware image.")
+                .clicked()
+            {
+                self.spawn(
+                    Job::Flash {
+                        port: self.flash_port.clone(),
+                        firmware: self.flash_path.clone().unwrap(),
+                    },
+                    ctx,
+                );
+            }
+        });
+    }
+
+    pub(crate) fn info_tab(&mut self, ui: &mut Ui) {
+        let Some(header) = &self.header else {
+            theme::card(ui, |ui| {
+                theme::section(ui, "No device connected");
+                ui.weak("Connect your SP-1 by USB, then select Refresh device to load its status.");
+            });
             return;
         };
 
-        ui.heading("Disk");
-        if !h.is_valid() {
-            ui.colored_label(egui::Color32::from_rgb(220, 120, 30),
-                "Not formatted -- use the Device tab.");
-        } else {
-            ui.label(format!("Format version {}", h.version));
-
-            let live_songs = self.songs.iter().filter(|e| !e.is_free()).count();
-            let total_secs: f64 = self.songs.iter()
-                .filter(|e| !e.is_free())
-                .map(|e| e.block_count as f64 * 128.0 / 48000.0)
-                .sum();
-            ui.label(format!(
-                "{} song{} -- {:.0}m{:02.0}s total",
-                live_songs, if live_songs == 1 { "" } else { "s" },
-                (total_secs / 60.0).floor(), total_secs % 60.0
-            ));
-        }
-
-        ui.separator();
-        ui.heading("Storage");
-        let used_bytes = h.next_free_block as u64 * 512;
-        match self.storage_total_bytes {
-            Some(total) if total > 0 => {
-                let used_gb = used_bytes as f64 / 1e9;
-                let total_gb = total as f64 / 1e9;
-                let frac = (used_bytes as f32 / total as f32).clamp(0.0, 1.0);
-                ui.add(egui::ProgressBar::new(frac).text(format!("{used_gb:.1}GB / {total_gb:.1}GB")));
+        theme::card(ui, |ui| {
+            theme::section(ui, "Song catalog");
+            if header.is_valid() {
+                let (count, blocks) = self
+                    .songs
+                    .iter()
+                    .filter(|entry| !entry.is_free())
+                    .fold((0, 0), |(count, blocks), entry| {
+                        (count + 1, blocks + u64::from(entry.block_count))
+                    });
+                let unit = if count == 1 { "song" } else { "songs" };
+                ui.label(format!("{count} {unit} · {} total", duration(blocks)));
+                ui.weak(format!("Disk format v{}", header.version));
+            } else {
+                ui.colored_label(theme::WARNING, "Storage needs to be formatted.");
             }
-            _ => {
-                ui.label(format!("{:.1}GB used (total capacity unknown)", used_bytes as f64 / 1e9));
-            }
-        }
-
-        ui.separator();
-        ui.heading("Battery");
-        match &self.battery {
-            Some(b) => {
-                match b.percent {
-                    Some(pct) => {
-                        ui.add(egui::ProgressBar::new(pct as f32 / 100.0).text(format!("{pct}%")));
-                    }
-                    None => { ui.label("percent unavailable"); }
+        });
+        theme::card(ui, |ui| {
+            theme::section(ui, "Storage");
+            let used = u64::from(header.next_free_block) * 512;
+            match self.storage_total_bytes {
+                Some(total) if total > 0 && header.is_valid() => {
+                    let frac = (used as f32 / total as f32).clamp(0.0, 1.0);
+                    ui.add(theme::progress(
+                        frac,
+                        format!(
+                            "{:.1} GB of {:.1} GB",
+                            used as f64 / 1e9,
+                            total as f64 / 1e9
+                        ),
+                    ));
                 }
-                let (text, color) = if b.usb_present && b.charging {
-                    ("Charging", egui::Color32::from_rgb(80, 180, 90))
-                } else if b.usb_present {
-                    ("USB connected, not charging", egui::Color32::from_rgb(200, 160, 60))
+                Some(total) if total > 0 => {
+                    ui.label(format!("{:.1} GB capacity", total as f64 / 1e9));
+                }
+                _ if header.is_valid() => {
+                    ui.label(format!(
+                        "{:.1} GB used · Total capacity unavailable",
+                        used as f64 / 1e9
+                    ));
+                }
+                _ => {
+                    ui.weak("Capacity unavailable.");
+                }
+            }
+        });
+        theme::card(ui, |ui| {
+            theme::section(ui, "Battery");
+            if let Some(battery) = &self.battery {
+                if let Some(percent) = battery.percent {
+                    ui.add(theme::progress(
+                        percent as f32 / 100.0,
+                        format!("About {percent}%"),
+                    ));
+                }
+                let status = if battery.usb_present && battery.charging {
+                    "Charging"
+                } else if battery.usb_present {
+                    "USB connected, battery idle"
                 } else {
-                    ("On battery", egui::Color32::GRAY)
+                    "On battery"
                 };
-                ui.colored_label(color, text);
-                ui.weak("Percent is approximate -- pending real calibration on this unit.");
+                ui.label(status);
+            } else {
+                ui.weak("Battery status requires marisko v0.5.0 or newer.");
             }
-            None => {
-                ui.weak("Battery status unavailable -- needs marisko v0.5.0 or newer.");
-            }
-        }
+        });
     }
 
-    pub(crate) fn diagnostics_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        if ui.add_enabled(!self.busy, egui::Button::new("Read diagnostics")).clicked() {
-            self.spawn(Job::Diagnostics, ctx);
-        }
-        ui.separator();
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.label(egui::RichText::new(&self.diagnostics_text).monospace());
+    pub(crate) fn diagnostics_tab(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        theme::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(!self.busy, theme::primary("Read diagnostics"))
+                    .clicked()
+                {
+                    self.spawn(Job::Diagnostics, ctx);
+                }
+                if ui
+                    .add_enabled(
+                        !self.diagnostics_text.is_empty(),
+                        Button::new("Copy report"),
+                    )
+                    .clicked()
+                {
+                    ctx.copy_text(self.diagnostics_text.clone());
+                }
+            });
+            if self.diagnostics_text.is_empty() {
+                ui.weak(if self.header.is_some() {
+                    "Read diagnostics to see a report from your SP-1."
+                } else {
+                    "Connect your SP-1 by USB to read diagnostics."
+                });
+            } else {
+                ui.separator();
+                ui.label(RichText::new(&self.diagnostics_text).monospace());
+            }
         });
     }
 }

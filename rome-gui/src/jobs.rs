@@ -27,7 +27,10 @@ pub struct DeviceSnapshot {
 // time) -- lets the queue hold either input mode uniformly. ─────────────────
 
 #[derive(Clone, Copy, PartialEq)]
-pub enum AddMode { FourStems, CombinedWav }
+pub enum AddMode {
+    FourStems,
+    CombinedWav,
+}
 
 #[derive(Clone)]
 pub enum SongInput {
@@ -56,20 +59,53 @@ impl SongInput {
 
 pub enum Job {
     Refresh,
-    TransferQueue { items: Vec<(String, SongInput)> },
-    SaveBundle { items: Vec<(String, BundleSource)>, dest: PathBuf },
-    RemoveSong { idx: u16 },
-    SwapSongs { idx_a: u16, idx_b: u16 },
+    TransferQueue {
+        items: Vec<(String, SongInput)>,
+    },
+    SaveBundle {
+        items: Vec<(String, BundleSource)>,
+        dest: PathBuf,
+    },
+    RemoveSong {
+        idx: u16,
+    },
+    SwapSongs {
+        idx_a: u16,
+        idx_b: u16,
+    },
     Format,
     Bootloader,
-    Flash { port: String, firmware: PathBuf },
+    Flash {
+        port: String,
+        firmware: PathBuf,
+    },
     Diagnostics,
+}
+
+impl Job {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Refresh => "Checking the SP-1 connection…",
+            Self::TransferQueue { .. } => "Preparing song transfer…",
+            Self::SaveBundle { .. } => "Saving bundle…",
+            Self::RemoveSong { .. } => "Removing song…",
+            Self::SwapSongs { .. } => "Updating song order…",
+            Self::Format => "Formatting storage…",
+            Self::Bootloader => "Switching to bootloader mode…",
+            Self::Flash { .. } => "Flashing firmware…",
+            Self::Diagnostics => "Reading diagnostics…",
+        }
+    }
 }
 
 pub enum JobMsg {
     Info(DeviceSnapshot),
     Progress { frac: f32, eta_secs: Option<f32> },
     Log(String),
+    Warning(String),
+    TransferFailed(Vec<(String, SongInput)>),
+    BundleSaveFailed(Vec<(String, BundleSource)>),
+    Disconnected,
     Diagnostics(String),
     Done,
     Error(String),
@@ -83,11 +119,20 @@ fn upload_one(
     tx: &mpsc::Sender<JobMsg>,
     ctx: &egui::Context,
 ) -> anyhow::Result<u16> {
-    let send = |m: JobMsg| { let _ = tx.send(m); ctx.request_repaint(); };
+    let send = |m: JobMsg| {
+        let _ = tx.send(m);
+        ctx.request_repaint();
+    };
 
-    send(JobMsg::Log(format!("loading \"{name}\" ({})...", input.mode_label())));
+    send(JobMsg::Log(format!(
+        "loading \"{name}\" ({})...",
+        input.mode_label()
+    )));
     let song = rome_core::encode_song(input.as_source())?;
-    send(JobMsg::Log(format!("encoded {} blocks, uploading \"{name}\"...", song.blocks.len())));
+    send(JobMsg::Log(format!(
+        "encoded {} blocks, uploading \"{name}\"...",
+        song.blocks.len()
+    )));
 
     let mut dev = rome_core::open_dev(None)?;
     let start = std::time::Instant::now();
@@ -103,7 +148,9 @@ fn upload_one(
         let _ = tx.send(JobMsg::Progress { frac, eta_secs });
         ctx.request_repaint();
     })?;
-    send(JobMsg::Log(format!("\"{name}\" uploaded -- catalog index {idx}")));
+    send(JobMsg::Log(format!(
+        "\"{name}\" uploaded -- catalog index {idx}"
+    )));
     Ok(idx)
 }
 
@@ -125,35 +172,58 @@ pub fn run_job(job: Job, tx: mpsc::Sender<JobMsg>, ctx: egui::Context) {
         match job {
             Job::Refresh => match fetch_info() {
                 Ok(snap) => send(JobMsg::Info(snap)),
-                Err(e) => send(JobMsg::Error(format!("{e:#}"))),
+                Err(e) => {
+                    send(JobMsg::Disconnected);
+                    send(JobMsg::Error(format!("{e:#}")));
+                }
             },
             Job::TransferQueue { items } => {
                 let total = items.len();
-                let mut had_error = false;
-                for (i, (name, input)) in items.iter().enumerate() {
-                    send(JobMsg::Progress { frac: 0.0, eta_secs: None });
-                    send(JobMsg::Log(format!("[{}/{}] uploading \"{}\"...", i + 1, total, name)));
-                    if let Err(e) = upload_one(name, input, &tx, &ctx) {
-                        had_error = true;
-                        send(JobMsg::Log(format!(
-                            "[{}/{}] \"{}\" FAILED: {e:#}", i + 1, total, name
-                        )));
+                let mut failed = Vec::new();
+                for (i, (name, input)) in items.into_iter().enumerate() {
+                    send(JobMsg::Progress {
+                        frac: 0.0,
+                        eta_secs: None,
+                    });
+                    send(JobMsg::Log(format!(
+                        "[{}/{total}] Uploading {name}…",
+                        i + 1
+                    )));
+                    if let Err(e) = upload_one(&name, &input, &tx, &ctx) {
+                        send(JobMsg::Warning(format!("{name}: {e:#}")));
+                        failed.push((name, input));
                     }
                 }
+                let failed_count = failed.len();
+                if failed_count > 0 {
+                    send(JobMsg::TransferFailed(failed));
+                }
+                let summary = format!("Uploaded {} of {total} songs", total - failed_count);
+                let summary = if failed_count > 0 {
+                    format!("{summary} · {failed_count} returned to the queue")
+                } else {
+                    summary
+                };
+                send(if failed_count > 0 {
+                    JobMsg::Warning(summary)
+                } else {
+                    JobMsg::Log(summary)
+                });
                 match fetch_info() {
                     Ok(snap) => send(JobMsg::Info(snap)),
-                    Err(e) => send(JobMsg::Error(format!("{e:#}"))),
+                    Err(e) => {
+                        send(JobMsg::Disconnected);
+                        send(JobMsg::Error(format!("{e:#}")));
+                    }
                 }
-                send(JobMsg::Log(if had_error {
-                    "queue transfer finished with errors -- see log above".to_string()
-                } else {
-                    format!("queue transfer complete -- {total} song(s) uploaded")
-                }));
             }
             Job::SaveBundle { items, dest } => {
                 match bundle::save_bundle(&dest, &items, &tx, &ctx) {
-                    Ok(()) => send(JobMsg::Log(format!("bundle saved: {}", dest.display()))),
-                    Err(e) => send(JobMsg::Error(format!("{e:#}"))),
+                    Ok(()) => send(JobMsg::Log(format!("Bundle saved to {}", dest.display()))),
+                    Err(e) => {
+                        send(JobMsg::BundleSaveFailed(items));
+                        send(JobMsg::Error(format!("Could not save bundle: {e:#}")));
+                    }
                 }
             }
             Job::RemoveSong { idx } => {
@@ -163,8 +233,16 @@ pub fn run_job(job: Job, tx: mpsc::Sender<JobMsg>, ctx: egui::Context) {
                 })();
                 match result {
                     Ok(()) => match fetch_info() {
-                        Ok(snap) => send(JobMsg::Info(snap)),
-                        Err(e) => send(JobMsg::Error(format!("{e:#}"))),
+                        Ok(snap) => {
+                            send(JobMsg::Info(snap));
+                            send(JobMsg::Log("Song removed".into()));
+                        }
+                        Err(e) => {
+                            send(JobMsg::Disconnected);
+                            send(JobMsg::Error(format!(
+                                "Could not reload the catalog: {e:#}"
+                            )));
+                        }
                     },
                     Err(e) => send(JobMsg::Error(format!("{e:#}"))),
                 }
@@ -176,8 +254,16 @@ pub fn run_job(job: Job, tx: mpsc::Sender<JobMsg>, ctx: egui::Context) {
                 })();
                 match result {
                     Ok(()) => match fetch_info() {
-                        Ok(snap) => send(JobMsg::Info(snap)),
-                        Err(e) => send(JobMsg::Error(format!("{e:#}"))),
+                        Ok(snap) => {
+                            send(JobMsg::Info(snap));
+                            send(JobMsg::Log("Song order updated".into()));
+                        }
+                        Err(e) => {
+                            send(JobMsg::Disconnected);
+                            send(JobMsg::Error(format!(
+                                "Could not reload the catalog: {e:#}"
+                            )));
+                        }
                     },
                     Err(e) => send(JobMsg::Error(format!("{e:#}"))),
                 }
@@ -192,7 +278,12 @@ pub fn run_job(job: Job, tx: mpsc::Sender<JobMsg>, ctx: egui::Context) {
                         send(JobMsg::Log("disk formatted".into()));
                         match fetch_info() {
                             Ok(snap) => send(JobMsg::Info(snap)),
-                            Err(e) => send(JobMsg::Error(format!("{e:#}"))),
+                            Err(e) => {
+                                send(JobMsg::Disconnected);
+                                send(JobMsg::Error(format!(
+                                    "Could not reload the catalog: {e:#}"
+                                )));
+                            }
                         }
                     }
                     Err(e) => send(JobMsg::Error(format!("{e:#}"))),
@@ -204,10 +295,12 @@ pub fn run_job(job: Job, tx: mpsc::Sender<JobMsg>, ctx: egui::Context) {
                     dev.power_off()
                 })();
                 match result {
-                    Ok(()) => send(JobMsg::Log(
-                        "device powering off -- press function to wake it into the bootloader"
-                            .into(),
-                    )),
+                    Ok(()) => {
+                        send(JobMsg::Disconnected);
+                        send(JobMsg::Log(
+                            "Press Function on your SP-1 to wake it into the bootloader.".into(),
+                        ));
+                    }
                     Err(e) => send(JobMsg::Error(format!("{e:#}"))),
                 }
             }
@@ -234,8 +327,17 @@ pub fn run_job(job: Job, tx: mpsc::Sender<JobMsg>, ctx: egui::Context) {
                          crc_errors={} blocks_fed={}\n  ain0={} ain1={}\n\n\
                          Codec:\n  init_ok={} i2c_errors={}\n  CS42L42 PLL lock={:#04x} \
                          HP_CTL={:#04x}\n",
-                        diag[0], diag[1], diag[2], diag[6], diag[5], diag[7], diag[8],
-                        codec[0], codec[12], codec[14], codec[24],
+                        diag[0],
+                        diag[1],
+                        diag[2],
+                        diag[6],
+                        diag[5],
+                        diag[7],
+                        diag[8],
+                        codec[0],
+                        codec[12],
+                        codec[14],
+                        codec[24],
                     ))
                 })();
                 match result {
@@ -254,9 +356,10 @@ pub fn fetch_info() -> anyhow::Result<DeviceSnapshot> {
     let raw = dev.disk_info()?;
     let header = DiskHeader::from_block(&raw);
 
-    let storage_total_bytes = dev.extcsd_dump().ok().map(|e| {
-        u32::from_le_bytes([e[212], e[213], e[214], e[215]]) as u64 * 512
-    });
+    let storage_total_bytes = dev
+        .extcsd_dump()
+        .ok()
+        .map(|e| u32::from_le_bytes([e[212], e[213], e[214], e[215]]) as u64 * 512);
     let battery = dev.battery().ok();
 
     let songs = if header.is_valid() && header.song_count > 0 {
@@ -265,5 +368,10 @@ pub fn fetch_info() -> anyhow::Result<DeviceSnapshot> {
         Vec::new()
     };
 
-    Ok(DeviceSnapshot { header, songs, storage_total_bytes, battery })
+    Ok(DeviceSnapshot {
+        header,
+        songs,
+        storage_total_bytes,
+        battery,
+    })
 }

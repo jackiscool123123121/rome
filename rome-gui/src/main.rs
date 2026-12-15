@@ -11,6 +11,7 @@ mod bundle;
 mod install;
 mod jobs;
 mod tabs;
+mod theme;
 
 use app::RomeApp;
 use eframe::egui;
@@ -18,12 +19,12 @@ use eframe::egui;
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([620.0, 760.0])
-            .with_min_inner_size([480.0, 480.0]),
+            .with_inner_size([1040.0, 750.0])
+            .with_min_inner_size([620.0, 480.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "rome",
+        "Rome",
         options,
         Box::new(|cc| Ok(Box::new(RomeApp::new(cc)))),
     )
